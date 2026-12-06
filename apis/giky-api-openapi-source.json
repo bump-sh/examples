@@ -1,0 +1,1418 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Giky API Task API",
+    "version": "1.0.0",
+    "description": "An asynchronous REST API for media generation. Read the current model, input schema and published price catalog without a key. Submit a metered task with a server-side Bearer API key and an Idempotency-Key, then persist its task ID for polling."
+  },
+  "security": [
+    {
+      "apiKey": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "apiKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Giky API key from the signed-in API Keys workspace. Send only from a trusted server. Website cookies and MCP OAuth tokens do not authenticate this REST API."
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string",
+                "description": "Sanitized human-readable explanation of the error."
+              },
+              "parameter": {
+                "type": "string",
+                "description": "Offending request field, header, or query parameter path when applicable (for example input.duration_seconds, input.resolution, input.unknown_key, operation, or Idempotency-Key)."
+              },
+              "retryable": {
+                "type": "boolean",
+                "description": "True for transient failures (429, 502, 503, 504); false for non-retryable client or conflict errors (400, 401, 402, 403, 404, 409)."
+              },
+              "request_id": {
+                "type": "string",
+                "description": "Request reference when provided by the task service; edge rejections may omit it."
+              }
+            },
+            "required": [
+              "code"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "Balance": {
+        "type": "object",
+        "required": [
+          "currency",
+          "credits_per_usd",
+          "credits",
+          "usd",
+          "quota_per_usd",
+          "unlimited_key"
+        ],
+        "properties": {
+          "currency": {
+            "const": "USD",
+            "description": "Settlement currency."
+          },
+          "credits_per_usd": {
+            "type": "integer",
+            "minimum": 1,
+            "examples": [
+              100
+            ],
+            "description": "Prepaid credits per USD ($1 = 100 credits)."
+          },
+          "credits": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Available balance in prepaid credits ($1 = 100 credits). May be null for unlimited keys when upstream hides account balance from token authentication."
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Available balance in USD. Null when credits is null."
+          },
+          "quota_per_usd": {
+            "type": "number",
+            "description": "Internal quota units per USD (for example 500000)."
+          },
+          "unlimited_key": {
+            "type": "boolean",
+            "description": "Whether the authenticated API key has no per-key credit spending cap."
+          }
+        },
+        "description": "Read-only balance snapshot for the authenticated API key."
+      },
+      "Task": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exact public catalog model slug for this task when available."
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "submitting",
+              "running",
+              "succeeded",
+              "failed",
+              "needs_review"
+            ],
+            "type": "string"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Safe task failure category. Examples: insufficient_balance, invalid_input, content_rejected, cancelled_before_submit, generation_failed, task_processing_error. Check the usage ledger before assuming a refund."
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sanitized human-readable explanation when status is failed or needs_review; null otherwise."
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Elapsed milliseconds from created_at to updated_at once status is terminal (succeeded or failed); null while queued, submitting, running, or needs_review."
+          },
+          "billed_usd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^\\d+\\.\\d{6}$",
+            "description": "Immutable ledger-verified USD settlement formatted to 6 decimal places (for example \"0.308000\") when status is succeeded and a verified settlement record is attached; currently null until direct billing-ledger readback is enabled (and always null while in progress, failed/refunded, or in needs_review)."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Conservative ISO-8601 expiration hint (24 hours from task completion) for returned output URLs when status is succeeded and outputs are present; null otherwise. Upstream signed URLs may expire earlier or later — download outputs promptly to your own storage."
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uri"
+            },
+            "description": "Result file URLs when succeeded (included on both GET /v1/tasks/{id} and GET /v1/tasks). Download important files to your own storage."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "outputs",
+          "error_code",
+          "created_at",
+          "updated_at"
+        ],
+        "description": "Task status projection. Read output URLs only after succeeded. needs_review is an uncertain outcome under reconciliation; poll the existing task rather than creating duplicate work. GET /v1/tasks returns tasks newest-first (created_at DESC, id DESC) with model and outputs included."
+      },
+      "CreateTask": {
+        "type": "object",
+        "required": [
+          "model",
+          "operation",
+          "input"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "Exact model identifier from the public catalog. Check the selected operation and its input schema.",
+            "examples": [
+              "seedance-2-0",
+              "seedance-2-0-mini",
+              "seedance-2-0-fast",
+              "seedance-2-5",
+              "seedance-2-5-flash",
+              "wan-3-0",
+              "qwen-image",
+              "seedream-5-flash",
+              "seedream-5-lite",
+              "seedream-5-pro"
+            ]
+          },
+          "operation": {
+            "type": "string",
+            "description": "Exact operation key from the selected live catalog model’s parameters object. Do not infer support from another model or version."
+          },
+          "input": {
+            "type": "object",
+            "description": "Exact schema from GET /api/catalog; extra input fields are rejected"
+          },
+          "callback": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "endpoint_id"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "endpoint_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "description": "Endpoint created in the signed-in Webhooks dashboard."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "url",
+                  "secret"
+                ],
+                "additionalProperties": false,
+                "description": "Legacy integration on an administrator-approved origin.",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "secret": {
+                    "type": "string",
+                    "minLength": 32
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "TaskList": {
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Task"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Pass as before to read the next page; null ends pagination."
+          }
+        }
+      },
+      "CancelResult": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "error_code"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "const": "failed"
+          },
+          "error_code": {
+            "const": "cancelled_before_submit"
+          }
+        }
+      },
+      "PublishedPrice": {
+        "type": "object",
+        "required": [
+          "revision",
+          "amount",
+          "unit",
+          "resolution",
+          "duration",
+          "operation"
+        ],
+        "description": "Match operation, resolution, duration and all when conditions to the requested inputs. Prices are published configuration values; refresh before paid work.",
+        "properties": {
+          "revision": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "string",
+            "pattern": "^\\d+(\\.\\d+)?$",
+            "description": "USD decimal rate, not credits. For unit second, multiply by selected duration_seconds; for unit image, this is the output image rate."
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "image",
+              "second"
+            ]
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "duration": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Matching clip duration in seconds; zero for image pricing."
+          },
+          "operation": {
+            "type": "string"
+          },
+          "when": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Input conditions such as quality or generate_audio that must match this row."
+          },
+          "inputImageFee": {
+            "type": "object",
+            "required": [
+              "amount",
+              "free"
+            ],
+            "properties": {
+              "amount": {
+                "type": "string",
+                "description": "Additional USD charge per input image beyond the free count."
+              },
+              "free": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      "TaskEvents": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "event_type": {
+                  "type": "string",
+                  "enum": [
+                    "task.succeeded",
+                    "task.failed",
+                    "task.needs_review"
+                  ]
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "delivered",
+                    "dead"
+                  ]
+                },
+                "attempts": {
+                  "type": "integer"
+                },
+                "replay_count": {
+                  "type": "integer"
+                },
+                "last_status": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "next_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "delivered_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                }
+              }
+            }
+          }
+        }
+      },
+      "WebhookEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "task_id",
+          "status",
+          "outputs"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "task.succeeded",
+              "task.failed",
+              "task.needs_review"
+            ]
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed",
+              "needs_review"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "description": "Public catalog model slug for this task when available."
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uri"
+            }
+          },
+          "error_code": {
+            "type": "string",
+            "description": "Safe error category included on task.failed and task.needs_review events."
+          },
+          "error_message": {
+            "type": "string",
+            "description": "Sanitized human-readable explanation included on task.failed and task.needs_review events."
+          },
+          "billed_usd": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d{6}$",
+            "description": "Immutable ledger-verified 6-decimal USD settlement included on task.succeeded events only when a verified settlement record is attached (omitted otherwise)."
+          }
+        },
+        "description": "Signed customer webhook JSON body delivered with X-Webhook-Id, X-Webhook-Timestamp, and HMAC-SHA256 X-Webhook-Signature over timestamp + '.' + rawBody."
+      },
+      "UploadResult": {
+        "type": "object",
+        "required": [
+          "url",
+          "expires_at",
+          "content_type",
+          "size_bytes"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Time-limited signed HTTPS URL expiring at expires_at, suitable for image_urls, last_image_urls, or keyframe_urls inputs."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO-8601 timestamp when the temporary uploaded object expires (default 24 hours)."
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "image/jpeg",
+              "image/png",
+              "image/webp",
+              "video/mp4"
+            ]
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "description": "Metadata returned after uploading a temporary reference image or video via POST /v1/uploads."
+      }
+    }
+  },
+  "paths": {
+    "/v1/balance": {
+      "get": {
+        "summary": "Read current account balance for this API key",
+        "description": "Read-only balance lookup authenticated with a server-side Bearer API key. Returns available balance in prepaid credits ($1 = 100 credits) and USD. Uses the per-key read rate limit (240 requests/minute).",
+        "responses": {
+          "200": {
+            "description": "Current balance snapshot in credits and USD",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Balance"
+                },
+                "example": {
+                  "currency": "USD",
+                  "credits_per_usd": 100,
+                  "credits": 1000,
+                  "usd": 10,
+                  "quota_per_usd": 500000,
+                  "unlimited_key": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid, expired, disabled or IP-restricted API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded; read Retry-After and X-RateLimit-* headers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Limit": {
+                "description": "Maximum requests permitted in the current rate-limit window.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Remaining requests in the current rate-limit window (0 when rate-limited).",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Balance service temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "getBalance",
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/v1/tasks": {
+      "get": {
+        "summary": "List tasks owned by this API key (newest first)",
+        "description": "Returns tasks belonging to the authenticated API key ordered newest-first (created_at DESC, id DESC) with model and outputs included. Uses the per-key read rate limit (240 requests/minute).",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Keyset cursor UUID from next_cursor to fetch older tasks; results are ordered newest-first (created_at DESC, id DESC)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "data (newest-first with model and outputs) and next_cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid, expired, disabled or IP-restricted key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded; Retry-After is in seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying. Preserve submission identity.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Limit": {
+                "description": "Maximum requests permitted in the current rate-limit window.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Remaining requests in the current rate-limit window (0 when rate-limited).",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable; preserve task and request identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "listTasks",
+        "tags": [
+          "Tasks"
+        ]
+      },
+      "post": {
+        "summary": "Create an asynchronous generation task",
+        "description": "May incur a generation charge. HTTP 202 acknowledges task creation, not completion. Preserve idempotency key and request body across uncertain submit responses. Uses the per-key write rate limit (60 requests/minute).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTask"
+              },
+              "example": {
+                "model": "seedream-5-flash",
+                "operation": "text-to-image",
+                "input": {
+                  "prompt": "A blue cup on a white table",
+                  "resolution": "2K",
+                  "aspect_ratio": "1:1"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Task accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input, unsupported operation, unpriced configuration, or invalid Idempotency-Key. Response includes error.parameter, error.message, and retryable: false.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or restricted key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Insufficient account balance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "API key credit spending limit reached (key_quota_exhausted) or disallowed cross-origin browser request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Configuration changed or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body exceeds 128 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Uncompressed JSON required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited; Retry-After is in seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying. Preserve submission identity.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Limit": {
+                "description": "Maximum requests permitted in the current rate-limit window.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Remaining requests in the current rate-limit window (0 when rate-limited).",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable; submission may be uncertain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+            }
+          }
+        ],
+        "operationId": "createTask",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/v1/tasks/{id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Read a task without exposing prompt, credentials or callback secrets",
+        "responses": {
+          "200": {
+            "description": "Task",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, disabled or restricted API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task absent or belongs to a different account (or disallowed by key model restrictions)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded; Retry-After is in seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Limit": {
+                "description": "Maximum requests permitted in the current rate-limit window.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Remaining requests in the current rate-limit window (0 when rate-limited).",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable; preserve task and request identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "getTask",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Poll at least five seconds apart with the submitting API key or another active, authorized API key belonging to the same account (supports safe key rotation; tasks from other accounts always return 404). An output is ready only when status is succeeded. A timeout, service error or needs_review does not establish failure or refund."
+      }
+    },
+    "/v1/tasks/{id}/events": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Read callback delivery status, attempts and next retry time",
+        "responses": {
+          "200": {
+            "description": "Delivery records without destination credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskEvents"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, disabled or restricted API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded; Retry-After is in seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Limit": {
+                "description": "Maximum requests permitted in the current rate-limit window.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Remaining requests in the current rate-limit window (0 when rate-limited).",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable; preserve task and request identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "listTaskEvents",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/v1/tasks/{id}/cancel": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Cancel an unsubmitted queued task",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cancelled before submission; no financial operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, disabled or restricted API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot cancel an already claimed or submitted task",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded; Retry-After is in seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Limit": {
+                "description": "Maximum requests permitted in the current rate-limit window.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Remaining requests in the current rate-limit window (0 when rate-limited).",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable; preserve task and request identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "cancelTask",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/v1/uploads": {
+      "post": {
+        "summary": "Upload a temporary reference image or video for generation inputs",
+        "description": "Authenticated first-party media upload accepting multipart/form-data (field 'file'), application/json ({ data: base64 or data-URI, content_type?, filename? }), or raw binary body. Strict MIME allowlist (image/jpeg, image/png, image/webp, video/mp4) with magic-byte verification, max 15 MiB, and 24h default TTL. Returns 503 upload_storage_unconfigured when object storage env vars (UPLOAD_S3_* or UPLOAD_SUPABASE_*) are not configured on the server.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "data"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "data": {
+                    "type": "string",
+                    "description": "Base64-encoded file bytes or a base64 data URI (for example data:image/png;base64,...)."
+                  },
+                  "content_type": {
+                    "type": "string",
+                    "enum": [
+                      "image/jpeg",
+                      "image/png",
+                      "image/webp",
+                      "video/mp4"
+                    ]
+                  },
+                  "filename": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Temporary media object uploaded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid payload or missing file/data field",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, disabled or restricted API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Upload exceeds maximum size (default 15 MiB)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Content-Type, compressed body, disallowed container brand (for example AVIF/HEIC), or magic-byte mismatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded; Retry-After is in seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Limit": {
+                "description": "Maximum requests permitted in the current rate-limit window.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Remaining requests in the current rate-limit window (0 when rate-limited).",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upload storage not configured (upload_storage_unconfigured) or temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "uploadMedia",
+        "tags": [
+          "Uploads"
+        ]
+      }
+    },
+    "/api/catalog": {
+      "get": {
+        "summary": "Public model catalog, parameters and published USD prices",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Currency and public models",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "currency",
+                    "models"
+                  ],
+                  "properties": {
+                    "currency": {
+                      "const": "USD"
+                    },
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "slug",
+                          "name",
+                          "kind",
+                          "parameters",
+                          "prices",
+                          "generationAvailable"
+                        ],
+                        "properties": {
+                          "slug": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string"
+                          },
+                          "parameters": {
+                            "type": "object",
+                            "description": "Map of operation names to closed JSON input schemas (additionalProperties: false). Inspect required fields, enums, ranges, and array items/minItems/maxItems constraints before submitting."
+                          },
+                          "prices": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "#/components/schemas/PublishedPrice"
+                            }
+                          },
+                          "generationAvailable": {
+                            "type": "boolean",
+                            "description": "Whether generation is currently available for this model. Also require a matching published price and supported operation."
+                          },
+                          "summary": {
+                            "type": "string",
+                            "description": "Public product description."
+                          },
+                          "family": {
+                            "type": "string"
+                          },
+                          "capabilities": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "tags": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Catalog unavailable"
+          }
+        },
+        "operationId": "getCatalog",
+        "tags": [
+          "Models"
+        ]
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "https://gikyapi.com"
+    }
+  ],
+  "externalDocs": {
+    "description": "Giky API developer documentation",
+    "url": "https://gikyapi.com/docs/"
+  },
+  "tags": [
+    {
+      "name": "Account",
+      "description": "API-key-authenticated balance lookup."
+    },
+    {
+      "name": "Models",
+      "description": "Public model discovery, parameters, availability and published pricing."
+    },
+    {
+      "name": "Tasks",
+      "description": "Account- and API-key-scoped generation tasks, results and delivery tracking."
+    },
+    {
+      "name": "Uploads",
+      "description": "Temporary authenticated media uploads for reference image and video inputs."
+    }
+  ]
+}
